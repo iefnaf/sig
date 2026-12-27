@@ -180,6 +180,9 @@ export class ConnectorClient {
     });
 
     ws.on("message", (data: unknown) => {
+      // close() is asynchronous. A buffered frame can arrive after stop(),
+      // even after a subsequent start() has installed a new socket.
+      if (this.stopped || this.ws !== ws) return;
       let message: Record<string, unknown>;
       try {
         message = JSON.parse(String(data));
