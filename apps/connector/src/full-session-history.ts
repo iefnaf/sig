@@ -25,7 +25,7 @@ interface Cursor {
   /** Hash of the record being resumed mid-way, so a rewritten line is noticed instead of spliced. */
   hash?: string;
   /** The file the cursor was issued for; a different file is a different session. */
-  ino?: number;
+  ino?: number | string;
 }
 
 const encode = (cursor: Cursor): string => `full.${Buffer.from(JSON.stringify(cursor)).toString("base64url")}`;
@@ -37,7 +37,9 @@ function decode(value: string | undefined): Cursor {
     if (!value.startsWith("full.") || value.length > 1024) throw new Error("shape");
     const cursor = JSON.parse(Buffer.from(value.slice(5), "base64url").toString("utf8")) as Cursor;
     const whole = (n: unknown): boolean => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
-    if (!whole(cursor.byte) || !whole(cursor.offset) || (cursor.ino !== undefined && !whole(cursor.ino))) throw new Error("fields");
+    const ino = cursor.ino;
+    const validInode = ino === undefined || whole(ino) || (typeof ino === "string" && /^[1-9]\d{0,19}$/.test(ino));
+    if (!whole(cursor.byte) || !whole(cursor.offset) || !validInode) throw new Error("fields");
     if (cursor.offset > 0 && typeof cursor.hash !== "string") throw new Error("hash");
     return cursor;
   } catch {
@@ -102,7 +104,7 @@ export async function readFullSessionHistory(path: string, since: string | undef
   const start = decode(since);
   let info;
   try {
-    info = await stat(path);
+    info = await stat(path, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       throw failure("no_history", since ? "The local session file is gone." : "The local session file does not exist (yet).");
@@ -110,11 +112,14 @@ export async function readFullSessionHistory(path: string, since: string | undef
     throw failure("no_history", "The local session file cannot be read.");
   }
   if (!info.isFile()) throw failure("no_history", "The local session record is not a file.");
-  if ((start.ino !== undefined && start.ino !== info.ino) || start.byte > info.size) {
+  // Node can expose a high-bit file ID as a signed bigint. Keep all 64 bits
+  // and preserve the numeric cursor format wherever it is exact.
+  const fileId = BigInt.asUintN(64, info.ino);
+  const ino = fileId <= Number.MAX_SAFE_INTEGER ? Number(fileId) : String(fileId);
+  if ((start.ino !== undefined && start.ino !== ino) || start.byte > info.size) {
     throw failure("cursor_invalid", "The local session was replaced. Reload its history.");
   }
   if (maxBytes < 4096) throw failure("history_budget", "The history byte budget is too small.");
-  const ino = info.ino;
   const entries: HistoryEntry[] = [];
   let cursor = since ?? encode({ byte: 0, offset: 0, ino });
   let budget = maxBytes - PAGE_OVERHEAD;
