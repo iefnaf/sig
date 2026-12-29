@@ -201,6 +201,34 @@ describe("ConnectorClient", () => {
     expect(store.getCredentials()).not.toBeNull();
   });
 
+  it.each([false, true])("does not accept buffered commands after stop (restarted=%s)", async (restart) => {
+    const handleCommand = vi.fn(async () => ({ ok: true as const }));
+    const client = new ConnectorClient({ store, WebSocketImpl: FakeWebSocket as never, handleCommand });
+    client.start();
+    const old = FakeWebSocket.instances[0]!;
+    old.simulateOpen();
+    // Model an asynchronous close handshake. A frame already on the wire can
+    // still arrive before the socket emits close.
+    old.close = () => { old.readyState = 2; };
+    client.stop();
+    if (restart) client.start();
+    try {
+      old.simulateMessage({ t: "cmd", id: "late", kind: "reconcile", args: {} });
+      expect(handleCommand).not.toHaveBeenCalled();
+      expect(store.database.prepare("SELECT COUNT(*) AS n FROM command").get()).toMatchObject({ n: 0 });
+      if (restart) {
+        const current = FakeWebSocket.instances[1]!;
+        current.simulateOpen();
+        current.simulateMessage({ t: "cmd", id: "late", kind: "reconcile", args: {} });
+        await Promise.resolve();
+        expect(handleCommand).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      client.stop();
+      old.simulateClose(1000);
+    }
+  });
+
   it("stop() closes the socket and suppresses reconnection", () => {
     vi.useFakeTimers();
     const client = new ConnectorClient({ store, WebSocketImpl: FakeWebSocket as never, minBackoffMs: 10 });
